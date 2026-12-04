@@ -13,7 +13,6 @@ import sys
 import threading
 import time
 import urllib.parse
-import urllib.request
 
 
 class Source:
@@ -97,163 +96,342 @@ class ManualSource(Source):
 
 TELEMETRY_PORT = 8765
 DEFAULT_TELEMETRY_URL = f"http://127.0.0.1:{TELEMETRY_PORT}/api/values"
+DEFAULT_TELEMETRY_TIMEOUT = 0.75
+DEFAULT_TELEMETRY_MAX_AGE = 1.0
+DEFAULT_TELEMETRY_ERROR_THRESHOLD = 3
+
+
+class _HTTPStatusError(Exception):
+    """The remote HTTP server answered, but not with the expected status."""
+
+
+class _PersistentHTTP:
+    """One direct HTTP/1.1 connection, owned exclusively by the polling thread.
+
+    HTTPConnection consumes complete responses before reusing a socket. A clean
+    server-side close is handled automatically; failed sockets are discarded.
+    No proxy, external dependencies, DNS discovery, or redirects are used.
+    """
+
+    def __init__(self, url, timeout):
+        parts = urllib.parse.urlsplit(url)
+        if (parts.scheme not in ('http', 'https') or not parts.hostname
+                or parts.username is not None or parts.password is not None
+                or parts.fragment):
+            raise ValueError('Telemetry requires a direct HTTP(S) URL without credentials or fragment')
+        port = parts.port or (443 if parts.scheme == 'https' else 80)
+        host = parts.hostname
+        self.address = f'[{host}]:{port}' if ':' in host else f'{host}:{port}'
+        self.path = parts.path or '/'
+        if parts.query:
+            self.path += '?' + parts.query
+        cls = http.client.HTTPSConnection if parts.scheme == 'https' else http.client.HTTPConnection
+        self.conn = cls(host, port, timeout=timeout)
+
+    def close(self):
+        self.conn.close()
+
+    def get(self):
+        # Count successful HTTP exchanges that needed a newly opened socket.
+        new_socket = self.conn.sock is None
+        try:
+            self.conn.request('GET', self.path, headers={
+                'Accept': 'text/plain', 'Connection': 'keep-alive',
+                'Cache-Control': 'no-cache', 'Accept-Encoding': 'identity',
+            })
+            with self.conn.getresponse() as resp:
+                status = resp.status
+                reason = resp.reason
+                age_header = resp.getheader('X-Telemetry-Age-Ms')
+                seq_header = resp.getheader('X-Telemetry-Sequence')
+                # Read to EOF (framed by HTTP), but never allocate an unbounded
+                # response. Large or incomplete bodies invalidate the socket.
+                body = resp.read(257)
+                if len(body) > 256:
+                    raise ValueError('Telemetry response exceeds 256 bytes')
+                if resp.length not in (None, 0):
+                    raise http.client.IncompleteRead(body, resp.length)
+                if not resp.isclosed():
+                    # read(n) may have hit the limit exactly. Complete the
+                    # framing before reuse; reject anything past the limit.
+                    if resp.read(1):
+                        raise ValueError('Telemetry response exceeds 256 bytes')
+            return status, reason, body, age_header, seq_header, new_socket
+        except (OSError, http.client.HTTPException, ValueError):
+            self.close()
+            raise
 
 
 class TelemetrySource(Source):
-    """Displacement measured on the testing machine, read over the LAN.
+    """Latest displacement/force from the Moira HTTP telemetry bridge.
 
-    Polls the telemetry bridge (Experiment/server.py) at GET /api/values,
-    which answers either "relative_mm,force_N" (plain text, 2 decimals) or
-    204 No Content when the machine is not publishing fresh data.
-
-    A background thread does the HTTP requests and keeps only the latest
-    sample, so read() never waits for the network and the FE loop never
-    queues behind the experiment. When the data stop (204, network error),
-    the last displacement is held, so the model does not jump back to zero;
-    status() then shows why and for how long.
+    Persistent HTTP/1.1; independent polling thread; short bounded retry
+    backoff; explicit no-data, transport, HTTP and protocol states. Last
+    displacement is held on faults, while force is withheld from calibration.
+    The optional server age header distinguishes publisher age from poll age.
     """
 
-    # same format check as Experiment/receiver.py (parse_values)
-    VALUES_RE = re.compile(r"(-?\d+\.\d{2}),(-?\d+\.\d{2})")
+    # Accept the original 2-decimal format and higher-precision CSV variants.
+    # Exactly two finite numeric fields; no extra columns, NaN or Inf.
+    _NUMBER = r'[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?'
+    VALUES_RE = re.compile(rf'({_NUMBER})\s*,\s*({_NUMBER})', re.ASCII)
 
-    # link states (self._state)
-    CONNECTING = "connecting"   # no answer from the server yet
-    OK = "ok"                   # last request returned a sample
-    NO_DATA = "no_data"         # server answers 204: the machine is not sending
-    ERROR = "error"             # no connection or invalid answer
+    CONNECTING = 'connecting'
+    OK = 'ok'
+    NO_DATA = 'no_data'
+    RETRYING = 'retrying'
+    ERROR = 'error'
+    HTTP_ERROR = 'http_error'
+    PROTOCOL_ERROR = 'protocol_error'
+    STALLED = 'stalled'  # derived locally when the worker/sample is too old
+    CLOSED = 'closed'
 
-    def __init__(self, channels, url=DEFAULT_TELEMETRY_URL, rate=15.0, scale=1.0, timeout=1.0):
+    def __init__(self, channels, url=DEFAULT_TELEMETRY_URL, rate=15.0,
+                 scale=1.0, timeout=DEFAULT_TELEMETRY_TIMEOUT,
+                 max_age=DEFAULT_TELEMETRY_MAX_AGE,
+                 error_threshold=DEFAULT_TELEMETRY_ERROR_THRESHOLD):
         super().__init__(channels)
         self.url = url
-        self.rate = float(rate)        # polling frequency [Hz]
-        self.scale = float(scale)      # channel value = scale * measured displacement
-        self.timeout = float(timeout)  # per-request timeout [s]
-        # "host:port" for the status line
-        parts = urllib.parse.urlsplit(url)
-        self.address = f"{parts.hostname}:{parts.port or (443 if parts.scheme == 'https' else 80)}"
-
-        # latest sample and link state, shared with the polling thread (guarded by _lock)
+        self.rate = float(rate)
+        self.scale = float(scale)
+        self.timeout = float(timeout)
+        self.max_age = float(max_age)
+        self.error_threshold = int(error_threshold)
+        if (not all(math.isfinite(v) and v > 0 for v in
+                    (self.rate, self.timeout, self.max_age))
+                or not math.isfinite(self.scale) or self.error_threshold < 1):
+            raise ValueError('Invalid telemetry rate, timeout, max_age, scale or error_threshold')
+        if self.max_age < 1.0 / self.rate:
+            raise ValueError('Telemetry max_age must be at least one polling interval')
+        self._transport = _PersistentHTTP(url, self.timeout)
+        self.address = self._transport.address
         self._lock = threading.Lock()
-        self._disp = 0.0          # last valid displacement [mm]; 0 before the first sample
-        self._force = 0.0         # last valid force [N]
-        self._read_force = None   # force of the sample last returned by read(),
-                                  # None if that sample was not fresh (see measured())
-        self._n_ok = 0            # number of valid samples received
-        self._state = self.CONNECTING
-        self._since = time.monotonic()   # when the current state was entered
-        self._error = ""          # short error text for the status line (state ERROR)
-        self._t_ok = collections.deque(maxlen=64)   # times of recent samples (read rate)
-
-        # no proxies: the machine PC is on the local network (like trust_env=False)
-        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         self._stop = threading.Event()
-        self._thread = threading.Thread(target=self._run, name="telemetry", daemon=True)
+        self._disp = 0.0
+        self._force = 0.0
+        self._read_force = None
+        self._read_valid_until = None
+        self._state = self.CONNECTING
+        self._since = time.monotonic()
+        self._error = ''
+        self._failures = 0
+        self._transport_failures = 0
+        self._n_ok = 0
+        self._t_ok = collections.deque(maxlen=128)
+        self._last_sample_at = None
+        self._last_http_at = None
+        self._sample_valid_until = None
+        self._publisher_age_ms = None
+        self._sequence = None
+        self._counts = collections.Counter()
+        self._last_rtt_ms = None
+        self._max_rtt_ms = 0.0
+        self._last_poll_at = None
+        self._max_poll_gap_ms = 0.0
+        self._last_error = None
+        self._last_error_at = None
+        self._thread = threading.Thread(target=self._run, name='telemetry', daemon=True)
         self._thread.start()
 
     @classmethod
     def parse(cls, text):
-        """'1.23,-45.60' -> (1.23, -45.6); raise ValueError on anything else."""
         m = cls.VALUES_RE.fullmatch(text.strip())
         if m is None:
-            raise ValueError(f"invalid /api/values response {text[:40]!r}")
+            raise ValueError(f'invalid /api/values response {text[:40]!r}')
         disp, force = map(float, m.groups())
         if not (math.isfinite(disp) and math.isfinite(force)):
-            raise ValueError("non-finite measurement")
+            raise ValueError('non-finite measurement')
         return disp, force
 
     @staticmethod
     def _log(msg):
-        print(f"[telemetry] {msg}", file=sys.stderr, flush=True)
+        # Logging transitions only. Failure of a closed stderr must not kill
+        # the receiver thread.
+        try:
+            print(f'[telemetry] {msg}', file=sys.stderr, flush=True)
+        except (OSError, ValueError):
+            pass
 
-    def _set_state(self, state, error=""):
-        """Switch the link state (call with _lock held); keeps the start time
-        while the state does not change, for the "(N s)" shown on screen."""
+    def _set_state(self, state, error=''):
         if state != self._state:
             self._state, self._since = state, time.monotonic()
         self._error = error
 
+    @staticmethod
+    def _short_error(exc):
+        return f'{type(exc).__name__}: {str(exc) or type(exc).__name__}'
+
     def _poll_once(self):
-        """One GET request; updates the shared state. Raises on failure."""
-        with self._opener.open(self.url, timeout=self.timeout) as resp:
-            status = resp.status
-            body = resp.read(256).decode("ascii", "replace")
+        t0 = time.monotonic()
+        with self._lock:
+            self._counts['requests'] += 1
+            if self._last_poll_at is not None:
+                self._max_poll_gap_ms = max(self._max_poll_gap_ms,
+                                            (t0 - self._last_poll_at) * 1000)
+            self._last_poll_at = t0
+        status, reason, body, age_header, seq, new_socket = self._transport.get()
+        now = time.monotonic()
+        rtt = (now - t0) * 1000
+        with self._lock:
+            self._last_http_at = now
+            self._last_rtt_ms = rtt
+            self._max_rtt_ms = max(self._max_rtt_ms, rtt)
+            self._counts['http_responses'] += 1
+            self._counts[f'http_{status}'] += 1
+            if new_socket:
+                self._counts['new_connections_with_response'] += 1
         if status == 204:
-            # server is up, but the machine is not sending: keep the last values
             with self._lock:
+                self._publisher_age_ms = None
+                self._sequence = None
+                self._sample_valid_until = None
+                self._read_force = None
+                self._read_valid_until = None
+                self._failures = 0
+                self._transport_failures = 0
                 self._set_state(self.NO_DATA)
             return
-        disp, force = self.parse(body)
-        now = time.monotonic()
+        if status != 200:
+            raise _HTTPStatusError(f'HTTP {status} {reason}')
+        disp, force = self.parse(body.decode('ascii'))
+        # Optional server metadata: a conservative upper bound on acquisition
+        # age at receipt (server age plus full round-trip time). No clock sync.
+        age = None
+        if age_header is not None:
+            age = float(age_header)
+            if not math.isfinite(age) or age < 0:
+                raise ValueError('invalid X-Telemetry-Age-Ms header')
+            age += rtt
+        if seq is not None:
+            seq = int(seq)
+            if seq < 0:
+                raise ValueError('invalid X-Telemetry-Sequence header')
         with self._lock:
+            self._failures = 0
+            self._transport_failures = 0
+            self._publisher_age_ms = age
+            self._sequence = seq
+            if age is not None and age >= self.max_age * 1000:
+                self._counts['stale_samples'] += 1
+                self._sample_valid_until = None
+                self._read_force = None
+                self._read_valid_until = None
+                self._set_state(self.NO_DATA, 'publisher sample too old')
+                return
             self._disp, self._force = disp, force
             self._n_ok += 1
             self._t_ok.append(now)
+            self._last_sample_at = now
+            # Without headers this measures poll freshness, not acquisition age.
+            self._sample_valid_until = now + self.max_age - (age or 0) / 1000
+            self._counts['valid_samples'] += 1
             self._set_state(self.OK)
 
-    @staticmethod
-    def _short_error(exc):
-        """Compact error text, e.g. 'Connection refused' or 'timed out'."""
-        reason = getattr(exc, "reason", exc)          # URLError wraps the cause
-        return getattr(reason, "strerror", None) or str(reason) or type(exc).__name__
-
     def _run(self):
-        """Polling loop of the background thread."""
         interval = 1.0 / self.rate
-        delay = 1.0               # reconnect delay, grows on repeated errors
-        logged = None             # last message written to stderr (avoid flooding)
         next_tick = time.monotonic()
-        while not self._stop.is_set():
-            try:
-                self._poll_once()
-            except (OSError, ValueError, http.client.HTTPException) as exc:
-                # OSError covers URLError, HTTPError, timeouts, refused connections
-                short = self._short_error(exc)
+        logged_state = None
+        logged_error_at = -float('inf')
+        try:
+            while not self._stop.is_set():
+                try:
+                    self._poll_once()
+                except (OSError, http.client.HTTPException, ValueError, _HTTPStatusError) as exc:
+                    now = time.monotonic()
+                    short = self._short_error(exc)
+                    if isinstance(exc, _HTTPStatusError):
+                        kind = self.HTTP_ERROR
+                    elif isinstance(exc, ValueError):  # includes UnicodeDecodeError
+                        kind = self.PROTOCOL_ERROR
+                    else:
+                        kind = self.ERROR
+                        self._transport.close()
+                    with self._lock:
+                        self._failures += 1
+                        failures = self._failures
+                        self._transport_failures = (self._transport_failures + 1 if kind == self.ERROR else 0)
+                        self._counts[kind + '_count'] += 1
+                        self._last_error = short
+                        self._last_error_at = now
+                        self._sample_valid_until = None
+                        self._read_force = None
+                        self._read_valid_until = None
+                        state = (self.RETRYING if kind == self.ERROR and
+                                 self._transport_failures < self.error_threshold else kind)
+                        self._set_state(state, short)
+                    # Fast first retry, bounded backoff during persistent outage.
+                    # No 1-5 second unconditional sleep on a single TCP failure.
+                    delay = min(1.0, 0.05 * (2 ** min(failures - 1, 5)))
+                    if state != logged_state or now - logged_error_at >= 5.0:
+                        self._log(f'{state}: {short} ({self.url}); retry in {delay:.2f} s; failures={failures}')
+                        logged_state, logged_error_at = state, now
+                    self._stop.wait(delay)
+                    next_tick = time.monotonic()
+                    continue
+
                 with self._lock:
-                    self._set_state(self.ERROR, short)
-                msg = f"{type(exc).__name__}: {short}"
-                if msg != logged:
-                    self._log(f"{msg} ({self.url}); retrying")
-                    logged = msg
-                # back off like Experiment/receiver.py: 1 s, x1.7, at most 5 s
-                self._stop.wait(delay)
-                delay = min(5.0, delay * 1.7)
-                next_tick = time.monotonic()
-                continue
-
-            # report state changes (receiving / machine not sending) once
+                    state, error = self._state, self._error
+                if state != logged_state:
+                    self._log('receiving data' if state == self.OK else
+                              'no fresh data from the machine' + (f': {error}' if error else ''))
+                    logged_state = state
+                # Fixed rate, skip missed deadlines instead of catching up.
+                next_tick += interval
+                now = time.monotonic()
+                if next_tick < now:
+                    next_tick += (math.floor((now - next_tick) / interval) + 1) * interval
+                self._stop.wait(max(0.0, next_tick - now))
+        finally:
+            self._transport.close()
             with self._lock:
-                state = self._state
-            msg = "receiving data" if state == self.OK else "no fresh data from the machine"
-            if msg != logged:
-                self._log(msg)
-                logged = msg
-            delay = 1.0
+                self._sample_valid_until = None
+                self._set_state(self.CLOSED)
 
-            # fixed polling rate; if a request took too long, skip missed ticks
-            next_tick += interval
-            now = time.monotonic()
-            if next_tick < now:
-                next_tick = now
-            self._stop.wait(next_tick - now)
+    def _fresh_locked(self, now):
+        return (self._state == self.OK and self._sample_valid_until is not None
+                and now < self._sample_valid_until and not self._stop.is_set())
 
     def read(self):
         with self._lock:
             v = self.scale * self._disp
-            # remember the force of this very sample: the FE result is computed
-            # for this displacement, so the calibration must compare with it
-            self._read_force = self._force if self._state == self.OK else None
+            fresh = self._fresh_locked(time.monotonic())
+            # Keep force/displacement paired for the FEM step, never inject 0 N
+            # on a missing sample. The final measured() call rechecks validity.
+            self._read_force = self._force if fresh else None
+            self._read_valid_until = self._sample_valid_until if fresh else None
         return {c: v for c in self.channels}
 
     def measured(self):
-        # The force of the sample last returned by read(), not the newest one:
-        # between read() and measured() the loop solves and renders (20-60 ms),
-        # and a newer sample arriving meanwhile would pair the force with a
-        # different displacement (up to ~0.2 mm apart while loading), which
-        # biases the calibration by 10-20 % at small loads. None while no fresh
-        # samples arrive: a held force must not drive the calibration.
         with self._lock:
-            f = self._read_force
+            now = time.monotonic()
+            f = self._read_force if (self._fresh_locked(now) and
+                self._read_valid_until is not None and now < self._read_valid_until) else None
         return None if f is None else {c: f for c in self.channels}
+
+    def diagnostics(self):
+        """Cheap snapshot; can be used in a probe without importing OOFEM."""
+        now = time.monotonic()
+        with self._lock:
+            state = self._state
+            if state == self.OK and not self._fresh_locked(now):
+                state = self.STALLED
+            def age_ms(t):
+                return None if t is None else round(max(0.0, now - t) * 1000, 3)
+            return dict(state=state, worker_state=self._state,
+                        state_age_s=max(0.0, now - self._since),
+                        error=self._error, last_error=self._last_error,
+                        last_error_age_ms=age_ms(self._last_error_at),
+                        consecutive_failures=self._failures,
+                        consecutive_transport_failures=self._transport_failures,
+                        fresh=self._fresh_locked(now),
+                        last_sample_age_ms=age_ms(self._last_sample_at),
+                        last_http_age_ms=age_ms(self._last_http_at),
+                        publisher_age_at_receipt_ms=self._publisher_age_ms,
+                        sequence=self._sequence, valid_samples=self._n_ok,
+                        force_N=self._force, displacement_mm=self._disp,
+                        rtt_ms=self._last_rtt_ms, max_rtt_ms=self._max_rtt_ms,
+                        max_poll_gap_ms=self._max_poll_gap_ms,
+                        counts=dict(self._counts))
 
     def status(self):
         now = time.monotonic()
@@ -261,21 +439,32 @@ class TelemetrySource(Source):
             state, since, error, n_ok, force = (self._state, self._since, self._error,
                                                 self._n_ok, self._force)
             recent = [t for t in self._t_ok if now - t <= 2.0]
-        age = now - since
+            fresh = self._fresh_locked(now)
+            failures = self._transport_failures
+            last_http = self._last_http_at
+            if state == self.OK and not fresh:
+                state = self.STALLED
+        age = max(0.0, now - since)
         if state == self.OK:
-            # samples per second over the last 2 s
             rate = (len(recent) - 1) / (recent[-1] - recent[0]) if len(recent) > 1 else 0.0
-            link = f"receiving, {rate:.0f} reads/s"
+            link = f'receiving, {rate:.0f} reads/s'
         elif state == self.NO_DATA:
-            link = f"NO FRESH DATA from the machine for {age:.0f} s"
+            link = f'NO FRESH DATA from the machine for {age:.1f} s'
+        elif state == self.RETRYING:
+            link = f'retrying ({failures}: {error[:45]})'
         elif state == self.ERROR:
-            link = f"NO CONNECTION ({error[:40]}) for {age:.0f} s"
+            link = f'NO CONNECTION ({error[:45]}) for {age:.1f} s'
+        elif state in (self.HTTP_ERROR, self.PROTOCOL_ERROR):
+            link = f'INVALID RESPONSE ({error[:45]}) for {age:.1f} s'
+        elif state == self.STALLED:
+            link = f'POLL OR SAMPLE STALE ({now-last_http:.1f} s since HTTP)' if last_http is not None else 'POLL STALLED'
+        elif state == self.CLOSED:
+            link = 'closed'
         else:
-            link = f"connecting… {age:.0f} s"
-        text = f"telemetry {self.address} · {link}"
+            link = f'connecting… {age:.1f} s'
+        text = f'telemetry {self.address} · {link}'
         if n_ok:
-            # last measured force; held (not current) unless the link is OK
-            text += f" · measured F = {force:.2f} N" + ("" if state == self.OK else " (held)")
+            text += f' · measured F = {force:.2f} N' + ('' if fresh else ' (held)')
         return text
 
     def close(self):
